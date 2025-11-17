@@ -72,7 +72,7 @@ class RepoProfile(ABC, metaclass=SingletonMeta):
 
     # `min_testing`: If set, then subset of tests (not all) are run for post-bug validation
     # Affects get_test_cmd, get_valid_report
-    vz: bool = False
+    min_testing: bool = False
 
     # `min_pregold`: If set, then for pre-bug validation, individual runs are
     # performed instead of running the entire test suite
