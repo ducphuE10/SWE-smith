@@ -1,0 +1,21 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Run SWE-bench Evaluation",
+            "type": "python",
+            "request": "launch",
+            "module": "swesmith.harness.eval",
+            "args": [
+                "--dataset_path", "SWE-bench/SWE-smith",
+                "--predictions_path", "gold",
+                "--instance_ids", "oauthlib__oauthlib.1fd52536.combine_file__09vlzwgc",
+                "--run_id", "test_123",
+                "--workers", "0",
+                "--f2p_only"
+            ],
+            "justMyCode": false,
+            "console": "integratedTerminal"
+        }
+    ]
+}

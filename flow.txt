@@ -1,0 +1,314 @@
+---
+  SWE-smith Evaluation Code Flow
+
+  The evaluation process validates whether a model-generated patch correctly resolves a bug. Here's the complete flow:
+
+  1. Entry Point: main() in eval.py
+
+  # eval.py:97-106
+  main(run_id, workers, predictions_path, dataset_path, f2p_only, instance_ids, report_only, redo_existing)
+
+  Key steps:
+  - Loads dataset (HuggingFace or local JSON/JSONL)
+  - Loads predictions (or uses "gold" patches from dataset)
+  - Filters instances by instance_ids patterns
+  - Skips already completed evaluations (unless redo_existing=True)
+  - Creates payloads for parallel evaluation
+
+  2. Per-Instance Evaluation: run_evaluation()
+
+  # eval.py:37-94
+  run_evaluation(pred, instance, run_id, f2p_only, is_gold)
+
+  Flow:
+  1. Gets repository profile: registry.get_from_inst(instance) → returns language-specific profile (e.g., PythonProfile)
+  2. Calls run_patch_in_container() to execute tests
+  3. Processes results from test output logs
+  4. Returns {"status": "timeout"|"error"|"completed", "resolved": bool}
+
+  ---
+  3. Docker Container Setup & Test Execution: run_patch_in_container()
+
+  This is where the test script (.sh) is constructed:
+
+  # utils.py:96-252
+  run_patch_in_container(instance, run_id, log_dir, timeout, patch, commit, f2p_only, is_gold)
+
+  Detailed Steps:
+
+  A. Container Initialization (lines 119-148)
+
+  # Pull Docker image for the repository
+  rp.pull_image()
+
+  # Create container with 10GB memory limit
+  container = client.containers.create(
+      image=rp.image_name,  # e.g., "jyangballin/swesmith.x86_64.owner_repo.abc12345"
+      name=f"swesmith.eval.{run_id}.{instance_id}",
+      command="tail -f /dev/null",  # Keep container alive
+      platform="linux/x86_64",
+      mem_limit="10g"
+  )
+  container.start()
+
+  B. Git Checkout Strategy (lines 150-173)
+
+  # For evaluation: Check out to bug state
+  container.exec_run(f"git checkout {commit}")  # commit = instance_id
+
+  # CRITICAL: Revert one commit to bring tests back
+  # The branch structure has 2 commits:
+  #   HEAD~1: Bug commit (with F2P tests)
+  #   HEAD:   Bug commit + removed F2P test files
+  container.exec_run("git checkout HEAD~1")  # Brings F2P tests back into codebase
+
+  C. Patch Application (lines 175-206)
+
+  if patch is not None:
+      # Reset files to clean state
+      changed_files = " ".join([x.path for x in PatchSet(patch)])
+      container.exec_run(f"git checkout -- {changed_files}")
+
+      # Copy patch file into container
+      patch_file.write_text(patch)
+      copy_to_container(container, patch_file, Path("/tmp/swesmith_patch.diff"))
+
+      # Apply patch (with fallback strategies)
+      _apply_patch(instance_id, container, logger, is_gold)
+      # Tries in order:
+      #   1. git apply --verbose
+      #   2. git apply --verbose --reject
+      #   3. patch --batch --fuzz=5 -p1 -i
+
+      # Revert any changes to test files (prevent cheating)
+      f2p_files, p2p_files = rp.get_test_files(instance)
+      test_files = " ".join(f2p_files + p2p_files)
+      container.exec_run(f"git checkout -- {test_files}")
+
+  D. Test Script Construction (lines 208-224) ⭐
+
+  This is where the .sh script is generated:
+
+  # Get test command from repository profile
+  test_command, _ = rp.get_test_cmd(instance, f2p_only=f2p_only)
+  # Example for Python: "source /opt/miniconda3/bin/activate; conda activate testbed; pytest --disable-warnings --color=no --tb=no --verbose"
+
+  # Create eval.sh script
+  eval_file = Path(log_dir / "eval.sh")
+  eval_file.write_text(
+      "\n".join([
+          "#!/bin/bash",
+          "set -uxo pipefail",              # Exit on error, log commands
+          f"cd {DOCKER_WORKDIR}",           # cd /testbed
+          f": '{TEST_OUTPUT_START}'",       # Marker: : '>>>>> Start Test Output'
+          test_command,                      # Run tests (pytest/go test/cargo test/etc)
+          f": '{TEST_OUTPUT_END}'",         # Marker: : '>>>>> End Test Output'
+      ])
+      + "\n"
+  )
+
+  # Copy script into container
+  copy_to_container(container, eval_file, Path("/eval.sh"))
+
+  Example generated eval.sh:
+  #!/bin/bash
+  set -uxo pipefail
+  cd /testbed
+  : '>>>>> Start Test Output'
+  source /opt/miniconda3/bin/activate; conda activate testbed; pytest --disable-warnings --color=no --tb=no --verbose tests/test_foo.py
+  : '>>>>> End Test Output'
+
+  E. Test Execution (lines 226-238)
+
+  # Execute test script with timeout
+  test_output, timed_out, total_runtime = exec_run_with_timeout(
+      container,
+      "/bin/bash /eval.sh",
+      timeout=rp.timeout  # Default: 90 seconds
+  )
+
+  # Write raw output to test_output.txt
+  test_output_path = log_dir / "test_output.txt"
+  with open(test_output_path, "w") as f:
+      f.write(test_output)
+      if timed_out:
+          f.write(f"\n\nTESTS TIMEOUT: {timeout} seconds exceeded")
+
+  ---
+  4. Test Command Construction: get_test_cmd()
+
+  Repository profiles define how to run tests:
+
+  # base.py:396-485
+  rp.get_test_cmd(instance, f2p_only=False)
+
+  Logic:
+  1. f2p_only mode: Run only fail-to-pass test files
+  if f2p_only:
+      f2p_files, _ = rp.get_test_files(instance)
+      return f"{test_cmd} {' '.join(f2p_files)}", f2p_files
+  2. min_testing mode: Run only relevant tests (F2P + P2P files)
+  if self.min_testing and FAIL_TO_PASS in instance:
+      f2p_files, p2p_files = rp.get_test_files(instance)
+      return f"{test_cmd} {' '.join(f2p_files + p2p_files)}", ...
+  3. Full test suite: Run all tests (default)
+
+  Example for Python:
+  # python.py:40-45
+  def get_test_files(self, instance: dict) -> tuple[list[str], list[str]]:
+      # Extract unique test file paths from test case names
+      # "tests/test_foo.py::TestClass::test_method" → "tests/test_foo.py"
+      _helper = lambda tests: sorted(list(set([x.split("::", 1)[0] for x in tests])))
+      return _helper(instance[FAIL_TO_PASS]), _helper(instance[PASS_TO_PASS])
+
+  ---
+  5. Test Output Parsing & Validation
+
+  A. Extract Test Output: read_test_output()
+
+  # grading.py:21-37
+  content = Path(test_output_path).read_text()
+
+  # Check for failures
+  if APPLY_PATCH_FAIL in content:
+      return None, False
+  if TESTS_TIMEOUT in content:
+      return None, False
+
+  # Extract output between markers
+  start_sep = f"+ : '{TEST_OUTPUT_START}'"  # From bash -x output
+  end_sep = f"+ : '{TEST_OUTPUT_END}'"
+  start_idx = content.find(start_sep)
+  end_idx = content.find(end_sep)
+
+  return content[start_idx:end_idx], True
+
+  B. Parse Test Results: log_parser()
+
+  Each language profile implements custom parsing. For Python (pytest):
+
+  # python.py:82-91
+  def log_parser(self, log: str) -> dict[str, str]:
+      test_status_map = {}
+      for line in log.split("\n"):
+          for status in TestStatus:  # PASSED, FAILED, SKIPPED, ERROR, XFAIL
+              # Match: "tests/test_foo.py::test_bar PASSED"
+              is_match = re.match(rf"^(\S+)(\s+){status.value}", line)
+              if is_match:
+                  test_status_map[is_match.group(1)] = status.value
+      return test_status_map
+
+  Example output:
+  {
+      "tests/test_foo.py::test_bar": "PASSED",
+      "tests/test_foo.py::test_baz": "FAILED",
+      "tests/test_foo.py::test_qux": "PASSED"
+  }
+
+  C. Generate Evaluation Report: get_eval_report()
+
+  # grading.py:198-240
+  def get_eval_report(prediction, inst, test_log_path, f2p_only):
+      # Parse test output
+      test_output = read_test_output(test_log_path)
+      test_status_map = rp.log_parser(test_output)
+
+      # Compare against gold results
+      report = get_eval_tests_report(
+          test_status_map,      # Current run results
+          inst,                  # Contains FAIL_TO_PASS & PASS_TO_PASS lists
+          calculate_to_fail=False
+      )
+
+      # Check resolution status
+      if get_resolution_status(report) == ResolvedStatus.FULL:
+          return {"resolved": True, "tests_status": report}
+
+  D. Calculate Metrics: get_eval_tests_report()
+
+  # grading.py:109-195
+  def get_eval_tests_report(eval_status_map, gold_results):
+      # Resolution metrics (F2P tests)
+      f2p_success = []  # Were failing before, pass now ✓
+      f2p_failure = []  # Were failing before, still fail ✗
+
+      for test_case in gold_results[FAIL_TO_PASS]:
+          if test_passed(test_case, eval_status_map):
+              f2p_success.append(test_case)
+          else:
+              f2p_failure.append(test_case)
+
+      # Maintenance metrics (P2P tests)
+      p2p_success = []  # Were passing before, still pass ✓
+      p2p_failure = []  # Were passing before, now fail ✗ (regression)
+
+      for test_case in gold_results[PASS_TO_PASS]:
+          if test_passed(test_case, eval_status_map):
+              p2p_success.append(test_case)
+          else:
+              p2p_failure.append(test_case)
+
+      return {
+          FAIL_TO_PASS: {"success": f2p_success, "failure": f2p_failure},
+          PASS_TO_PASS: {"success": p2p_success, "failure": p2p_failure}
+      }
+
+  Resolution logic (from swebench):
+  # A patch resolves the issue if:
+  # 1. ALL F2P tests pass (f2p_failure == [])
+  # 2. ALL P2P tests pass (p2p_failure == [])
+  resolved = len(f2p_failure) == 0 and len(p2p_failure) == 0
+
+  ---
+  6. Final Report Generation
+
+  # eval.py:231-261
+  # Aggregate results across all instances
+  ids_resolved, ids_unresolved = [], []
+  for prediction in predictions.values():
+      report_path = log_dir / instance_id / "report.json"
+      report = json.load(open(report_path))
+
+      if report.get("resolved", False):
+          ids_resolved.append(instance_id)
+      else:
+          ids_unresolved.append(instance_id)
+
+  # Write summary report
+  json.dump({
+      "resolved": num_resolved,
+      "unresolved": len(ids_unresolved),
+      "total": len(predictions),
+      "ids_resolved": ids_resolved,
+      "ids_unresolved": ids_unresolved
+  }, open(log_dir / "report.json", "w"))
+
+  ---
+  Summary Diagram
+
+  main()
+    ├─> Load dataset & predictions
+    ├─> Filter instances
+    └─> For each instance (parallel):
+          run_evaluation()
+            ├─> run_patch_in_container()
+            │     ├─> Setup Docker container
+            │     ├─> Checkout git commit (HEAD~1 for tests)
+            │     ├─> Apply patch (3 strategies)
+            │     ├─> Generate eval.sh: ⭐
+            │     │     #!/bin/bash
+            │     │     set -uxo pipefail
+            │     │     cd /testbed
+            │     │     : '>>>>> Start Test Output'
+            │     │     <test_command>  # pytest/cargo/go/etc
+            │     │     : '>>>>> End Test Output'
+            │     ├─> Execute: /bin/bash /eval.sh (with timeout)
+            │     └─> Write test_output.txt
+            │
+            └─> get_eval_report()
+                  ├─> read_test_output() → Extract between markers
+                  ├─> log_parser() → Parse test results (regex)
+                  ├─> get_eval_tests_report() → Compare F2P/P2P
+                  └─> Return: {"resolved": bool, "tests_status": {...}}
+
+  The key innovation is using bash markers (: '>>>>> Start Test Output') to reliably extract test output from verbose bash logs (set -x), enabling language-agnostic test result parsing.
